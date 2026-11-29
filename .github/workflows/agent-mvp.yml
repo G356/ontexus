@@ -24,7 +24,7 @@ jobs:
         run: |
           cd backend
           set +e
-          uv run --python "3.10" python scripts/guarded_entrypoint.py -- \
+          uv run --no-project --python "3.10" python scripts/guarded_entrypoint.py -- \
             python -c "print('SHOULD_NOT_RUN')" > /tmp/negative.txt 2>&1
           code=$?
           set -e
@@ -36,7 +36,7 @@ jobs:
           fi
 
   frontend-ci:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright 1.60 has no ubuntu 26.04 build
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -49,6 +49,9 @@ jobs:
       - name: Frontend test:ci
         working-directory: frontend
         run: npm ci && npm run test:ci
+      - name: Install Playwright browsers
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
       # NOTE (2026-08-31 fix wave, Item 6): all three tests in this spec
       # unconditionally `test.skip()` — this job starts no backend and sets
       # no `AGENT_E2E_RUNTIME_*` seed env vars, so this step always exits
@@ -98,7 +101,7 @@ jobs:
   # any dependency install or model call could happen.
   business-journey-real-gate:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # Playwright 1.60 has no ubuntu 26.04 build
     steps:
       - uses: actions/checkout@v4
       - name: Require a trusted, same-repository pull request
@@ -194,6 +197,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      # Graph-query isolation tests (tests/v2/graph/test_safe_cypher_neo4j.py)
+      # run the B1–B11 bypass set against a real Neo4j; same version as compose.
+      neo4j:
+        image: neo4j:5.20-community
+        env:
+          NEO4J_AUTH: neo4j/ontexus-ci-neo4j
+        ports: ["7687:7687"]
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p ontexus-ci-neo4j 'RETURN 1'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -212,12 +227,15 @@ jobs:
       - name: Migration through the guard
         run: |
           cd backend
-          TEST_DATABASE_URL=postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
+          # Compose mounts this as an initdb script; the CI service can't.
+          psql postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
+            -v ON_ERROR_STOP=1 -f scripts/postgres-initdb/01-pgcrypto.sql
+          DATABASE_URL=postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
             python scripts/run_migrations.py upgrade head
       - name: API smoke through the guarded launcher
         run: |
           cd backend
-          TEST_DATABASE_URL=postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
+          DATABASE_URL=postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
             REDIS_URL=redis://localhost:6379/0 \
             python scripts/guarded_entrypoint.py -- python -m uvicorn app.main:app \
               --host 127.0.0.1 --port 8000 &
@@ -235,7 +253,7 @@ jobs:
           # Task 6A: bind the real named-queue topology (not just the
           # default queue) so a live worker startup proves every queue name
           # is valid, not only the static Compose/Python assertions.
-          TEST_DATABASE_URL=postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
+          DATABASE_URL=postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
             REDIS_URL=redis://localhost:6379/0 \
             timeout 25 python scripts/guarded_entrypoint.py -- python -m celery \
               -A app.tasks.celery_app worker --loglevel=warning --concurrency=1 \
@@ -252,6 +270,11 @@ jobs:
         # just 3.12. Started once here for the whole job and torn down once
         # at the very end (see "Stop runtime Postgres/MySQL fixtures" below).
         run: docker compose -f test_data/runtime/db/docker-compose.yml up -d --wait
+      # document_service converts legacy .doc/.ppt through headless soffice.
+      - name: Install LibreOffice
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libreoffice-writer libreoffice-impress
       - name: Backend core suites
         env:
           # See "Start runtime Postgres/MySQL fixtures" above: this plain
@@ -260,6 +283,9 @@ jobs:
           # by run_registered_cases.assert_deterministic_report) without these.
           RUNTIME_POSTGRES_URL: postgresql://runtime:runtime@localhost:55432/runtime
           RUNTIME_MYSQL_URL: mysql+pymysql://runtime:runtime@localhost:53306/runtime
+          NEO4J_TEST_URI: bolt://localhost:7687
+          NEO4J_TEST_USER: neo4j
+          NEO4J_TEST_PASSWORD: ontexus-ci-neo4j
         run: |
           cd backend
           TEST_DATABASE_URL=postgresql://ontexus:ontexus@localhost:5432/ontexus_test \
@@ -308,6 +334,8 @@ jobs:
       - name: Validate application Compose definitions
         if: matrix.python-version == '3.12'
         run: |
+          # env_file: .env is required and git-ignored; validate against the template
+          cp .env.example .env
           docker compose -f docker-compose.v2.yml config --quiet
           docker compose -f docker-compose.agent.yml config --quiet
       - name: Agent evaluation corpus

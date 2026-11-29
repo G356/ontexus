@@ -2,11 +2,15 @@ import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Database, BarChart3, ChevronDown, ChevronUp, Eye, GitBranch } from 'lucide-react'
 import { apiClientV2 } from '@/api/client'
+import type { AccessMode } from '@/api/sourceAccess'
+import { SourceAccessButton } from '@/components/SourceAccessDialog'
+import { useAuthStore } from '@/stores/authStore'
 
 interface Dataset {
   id: string
   name: string
   kind: string
+  access_mode?: AccessMode
 }
 
 interface SchemaColumn {
@@ -33,6 +37,8 @@ const KIND_META: Record<string, { labelKey: string; color: string }> = {
 
 export default function DatasetsTab() {
   const { t } = useTranslation()
+  const role = useAuthStore(s => s.user?.role)
+  const canEdit = role === 'editor' || role === 'admin'
   const [datasets, setDatasets] = useState<Dataset[]>([])
   const [loading, setLoading] = useState(true)
   const [expanded, setExpanded] = useState<string | null>(null)
@@ -66,8 +72,9 @@ export default function DatasetsTab() {
         const list = Array.isArray(vers) ? vers : []
         if (list.length > 0) {
           const latest = list[list.length - 1]
-          const pr = await apiClientV2.get(`/datasets/${id}/versions/${latest.version_no}/preview?limit=20`) as { rows?: Record<string, unknown>[] }
-          setPreviews(p => ({ ...p, [id]: pr.rows ?? [] }))
+          // 预览接口直接返回行数组
+          const rows = await apiClientV2.get(`/datasets/${id}/versions/${latest.version_no}/preview?limit=20`) as unknown
+          setPreviews(p => ({ ...p, [id]: Array.isArray(rows) ? rows as Record<string, unknown>[] : [] }))
         } else {
           setPreviews(p => ({ ...p, [id]: [] }))
         }
@@ -144,6 +151,7 @@ export default function DatasetsTab() {
                 <span className={`text-xs font-medium px-2 py-0.5 rounded border ${meta.color}`}>
                   {kindLabel}
                 </span>
+                {canEdit && <SourceAccessButton target={{ kind: 'dataset', id: ds.id, accessMode: ds.access_mode }} />}
                 {isOpen
                   ? <ChevronUp size={14} className="text-gray-400 shrink-0" />
                   : <ChevronDown size={14} className="text-gray-400 shrink-0" />
@@ -217,11 +225,14 @@ export default function DatasetsTab() {
                                 <tbody>
                                   {previews[ds.id].map((row, i) => (
                                     <tr key={i} className="border-b last:border-0 hover:bg-white">
-                                      {Object.values(row).map((v, j) => (
-                                        <td key={j} className="py-1.5 pr-4 text-gray-700 max-w-[8rem] truncate">
-                                          {String(v ?? '')}
-                                        </td>
-                                      ))}
+                                      {Object.keys(previews[ds.id][0]).map((key) => {
+                                        const value = row[key]
+                                        return (
+                                          <td key={key} className="py-1.5 pr-4 text-gray-700 max-w-[8rem] truncate">
+                                            {value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}
+                                          </td>
+                                        )
+                                      })}
                                     </tr>
                                   ))}
                                 </tbody>

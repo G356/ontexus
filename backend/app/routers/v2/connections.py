@@ -9,6 +9,7 @@ DELETE /api/v2/connections/{id}
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -22,10 +23,15 @@ from app.models.v2.connection import Connection
 from app.models.user import User
 from app.services.connection.config import (
     ConnectionConfigError,
+    bind_file_connection_config,
     build_connector_config,
     safe_connection_error,
 )
 from app.services.connection.registry import get_connector
+from app.services.source_access import (
+    SourceAccessDenied, grant_creator, readable_connection_ids, require_connection,
+)
+from app.routers.v2.source_access import source_http_error
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -56,38 +62,53 @@ class ConnectionResponse(BaseModel):
         from_attributes = True
 
 
+def _require(db: Session, user: User, connection_id: str, capability: str) -> Connection:
+    """来源授权（app.services.source_access）：无 read 返回 404，缺能力返回 403"""
+    try:
+        return require_connection(db, user, connection_id, capability)
+    except SourceAccessDenied as exc:
+        raise source_http_error(exc) from exc
+
+
 # ── 端点 ──────────────────────────────────────────────────────
 
 @router.post("", response_model=ConnectionResponse, status_code=201)
 def create_connection(body: ConnectionCreate, db: Session = Depends(get_db), current_user: User = Depends(require_editor)):
     """创建连接。config 加密后存储。"""
     from app.services import encryption_service
-    encrypted_config = {"_encrypted": encryption_service.encrypt(json.dumps(body.config))}
+    connection_id = str(uuid.uuid4())
+    persisted_config = (
+        bind_file_connection_config(connection_id, body.config)
+        if body.kind == "file" else dict(body.config)
+    )
+    encrypted_config = {"_encrypted": encryption_service.encrypt(json.dumps(persisted_config))}
 
     conn = Connection(
+        id=connection_id,
         name=body.name,
         kind=body.kind,
         config=encrypted_config,
         status="inactive",
         created_by=current_user.id,
+        security_domain_id=current_user.security_domain_id,
     )
     db.add(conn)
+    db.flush()
+    grant_creator(db, current_user, connection_id=conn.id)
     db.commit()
     db.refresh(conn)
     return conn
 
 
 @router.get("", response_model=list[ConnectionResponse])
-def list_connections(db: Session = Depends(get_db)):
-    return db.query(Connection).all()
+def list_connections(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    readable = readable_connection_ids(db, current_user)
+    return [conn for conn in db.query(Connection).all() if conn.id in readable]
 
 
 @router.get("/{connection_id}", response_model=ConnectionResponse)
-def get_connection(connection_id: str, db: Session = Depends(get_db)):
-    conn = db.query(Connection).filter(Connection.id == connection_id).first()
-    if not conn:
-        raise HTTPException(status_code=404, detail="Connection not found")
-    return conn
+def get_connection(connection_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    return _require(db, current_user, connection_id, "read")
 
 
 class TestConfigBody(BaseModel):
@@ -114,7 +135,7 @@ def _load_connection_connector(
     Keeping this in one helper ensures API tests, pipeline execution, and
     refresh workers all resolve the same saved database configuration.
     """
-    config = build_connector_config(conn.kind, conn.config, resource=resource)
+    config = build_connector_config(conn.kind, conn.config, resource=resource, connection_id=conn.id)
     return get_connector(conn.kind, config)
 
 
@@ -122,7 +143,12 @@ def _load_connection_connector(
 def test_connection_config(body: TestConfigBody, _=Depends(require_editor)):
     """测试连接配置（无需先创建 Connection，供 Builder 使用）"""
     try:
-        cfg = build_connector_config(body.type, body.config)
+        test_connection_id = str(uuid.uuid4()) if body.type == "file" else None
+        raw_config = (
+            bind_file_connection_config(test_connection_id, body.config)
+            if test_connection_id is not None else body.config
+        )
+        cfg = build_connector_config(body.type, raw_config, connection_id=test_connection_id)
         connector = get_connector(body.type, cfg)
         ok = connector.test_connection()
         result = {"success": ok}
@@ -134,11 +160,9 @@ def test_connection_config(body: TestConfigBody, _=Depends(require_editor)):
 
 
 @router.post("/{connection_id}/test")
-def test_connection(connection_id: str, db: Session = Depends(get_db), _=Depends(require_editor)):
+def test_connection(connection_id: str, db: Session = Depends(get_db), current_user: User = Depends(require_editor)):
     """连接测试。尝试真实连接并返回结果。"""
-    conn = db.query(Connection).filter(Connection.id == connection_id).first()
-    if not conn:
-        raise HTTPException(status_code=404, detail="Connection not found")
+    conn = _require(db, current_user, connection_id, "manage")
 
     try:
         connector = _load_connection_connector(conn)
@@ -159,12 +183,10 @@ def test_connection(connection_id: str, db: Session = Depends(get_db), _=Depends
 def list_connection_resources(
     connection_id: str,
     db: Session = Depends(get_db),
-    _=Depends(require_editor),
+    current_user: User = Depends(require_editor),
 ):
     """List tables/collections exposed by a saved connection."""
-    conn = db.query(Connection).filter(Connection.id == connection_id).first()
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = _require(db, current_user, connection_id, "read")
     try:
         connector = _load_connection_connector(conn)
         resources = connector.list_resources()
@@ -184,12 +206,10 @@ def sample_connection_resource(
     resource: str,
     limit: int = Query(20, ge=1, le=1000),
     db: Session = Depends(get_db),
-    _=Depends(require_editor),
+    current_user: User = Depends(require_editor),
 ):
     """Read a bounded sample from one saved connection resource."""
-    conn = db.query(Connection).filter(Connection.id == connection_id).first()
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = _require(db, current_user, connection_id, "read")
     try:
         connector = _load_connection_connector(conn, resource=resource)
         rows = connector.pull_sample(resource, limit=limit)
@@ -212,16 +232,14 @@ class RefreshConfigurationUpdate(BaseModel):
 @router.put("/{connection_id}/refresh-configuration", response_model=ConnectionResponse)
 def update_connection_refresh_configuration(
     connection_id: str, body: RefreshConfigurationUpdate,
-    db: Session = Depends(get_db), _=Depends(require_editor),
+    db: Session = Depends(get_db), current_user: User = Depends(require_editor),
 ):
     """管理侧的资源刷新配置修订：在同一数据库事务内更新 Connection 的
     cursor_contract 与该 (connection, resource) 的权威 RefreshSourceState
     修订号，二者必须原子生效——绝不允许 Connection 侧的 JSON/cursor_contract
     单独变更而不递增 config_version、失效旧的 lease/fence。
     """
-    conn = db.query(Connection).filter(Connection.id == connection_id).first()
-    if not conn:
-        raise HTTPException(status_code=404, detail="Connection not found")
+    conn = _require(db, current_user, connection_id, "manage")
 
     from app.services.v2.incremental.contract import update_source_configuration
 
@@ -239,10 +257,8 @@ def update_connection_refresh_configuration(
 
 
 @router.delete("/{connection_id}", status_code=204)
-def delete_connection(connection_id: str, db: Session = Depends(get_db), _=Depends(require_editor)):
-    conn = db.query(Connection).filter(Connection.id == connection_id).first()
-    if not conn:
-        raise HTTPException(status_code=404, detail="Connection not found")
+def delete_connection(connection_id: str, db: Session = Depends(get_db), current_user: User = Depends(require_editor)):
+    conn = _require(db, current_user, connection_id, "manage")
     db.delete(conn)
     db.commit()
 
@@ -262,8 +278,10 @@ class ScheduleUpdate(BaseModel):
 
 
 @router.post("/{connection_id}/schedule")
-def set_schedule(connection_id: str, body: ScheduleUpdate, db: Session = Depends(get_db), _=Depends(require_editor)):
+def set_schedule(connection_id: str, body: ScheduleUpdate, db: Session = Depends(get_db),
+                 current_user: User = Depends(require_editor)):
     """Compatibility delegate for the typed refresh schedule operation."""
+    _require(db, current_user, connection_id, "manage")
     from app.services.v2.incremental.operations import RefreshError, update_refresh_schedule
     from app.services.v2.scheduler.cron_service import CronService
 
@@ -291,16 +309,14 @@ def set_schedule(connection_id: str, body: ScheduleUpdate, db: Session = Depends
 
 
 @router.post("/{connection_id}/sync")
-def trigger_sync(connection_id: str, db: Session = Depends(get_db), _=Depends(require_editor)):
+def trigger_sync(connection_id: str, db: Session = Depends(get_db), current_user: User = Depends(require_editor)):
     """手动触发数据同步 through the persisted refresh policy.
 
     The compatibility response/task name is retained for valid batch and
     micro-batch connections, but event-driven sources must use the signed
     webhook route and can never be sent to the polling queue.
     """
-    conn = db.query(Connection).filter(Connection.id == connection_id).first()
-    if not conn:
-        raise HTTPException(404, "Connection not found")
+    conn = _require(db, current_user, connection_id, "manage")
 
     from app.services.v2.incremental.operations import RefreshError
     from app.tasks.v2.refresh_tasks import create_manual_connection_run, refresh_connection_task

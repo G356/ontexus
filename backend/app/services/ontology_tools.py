@@ -8,9 +8,89 @@ outcome payload; no writes or Actions execute here.
 from __future__ import annotations
 
 import json
+import logging
+import re
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
+
+_CJK = re.compile(r"[㐀-鿿]")
+# A translated query is cached per (source, target) for the life of the
+# worker; corpus language is cached per ontology. Both are cheap to recompute
+# but the LLM call is not.
+_TRANSLATIONS: dict[tuple[str, str], str] = {}
+_CORPUS_CJK: dict[str, bool] = {}
+
+
+def _corpus_is_cjk(db: Session, ontology_id: str) -> bool:
+    if ontology_id in _CORPUS_CJK:
+        return _CORPUS_CJK[ontology_id]
+    sample = db.execute(text(
+        "SELECT row_data::text FROM entity_instances "
+        "WHERE ontology_id = :o AND deleted_at IS NULL LIMIT 20"
+    ), {"o": ontology_id}).scalars().all()
+    text_sample = " ".join(sample)[:20_000]
+    ratio = len(_CJK.findall(text_sample)) / max(len(text_sample), 1)
+    _CORPUS_CJK[ontology_id] = ratio > 0.1
+    return _CORPUS_CJK[ontology_id]
+
+
+def _translate(db: Session, query: str, target: str) -> str:
+    key = (query, target)
+    if key in _TRANSLATIONS:
+        return _TRANSLATIONS[key]
+    try:
+        from app.services.llm_service import chat_completion
+        from app.services.model_callers.extraction import resolve_llm_caller
+        from app.services.model_config_selector import select_llm_model_config
+
+        config = select_llm_model_config(db)
+        if config is None:
+            return query
+        caller = resolve_llm_caller(db, config.id)
+        response = chat_completion(
+            caller["provider"], caller["api_key"], caller["api_base"], caller["model"],
+            [
+                {"role": "system", "content": (
+                    f"Translate the user's question into {target} search keywords. "
+                    "Return only the translation, no quotes or commentary."
+                )},
+                {"role": "user", "content": query},
+            ],
+            options={"temperature": 0, "max_tokens": 200},
+            timeout=30,
+        )
+        translated = (response.get("content") or "").strip()
+        if translated:
+            if len(_TRANSLATIONS) > 512:
+                _TRANSLATIONS.clear()
+            _TRANSLATIONS[key] = translated
+            return translated
+    except Exception:
+        logger.warning("query translation failed; searching the original query", exc_info=True)
+    return query
+
+
+def _search_query(db: Session, ontology_id: str, query: str) -> str:
+    """A Chinese question over an English corpus (and the reverse) has zero
+    lexical overlap. Translate at the tool boundary, not by asking the model
+    to keep guessing keywords."""
+    if not query:
+        return query
+    query_is_cjk = bool(_CJK.search(query))
+    corpus_is_cjk = _corpus_is_cjk(db, ontology_id)
+    if query_is_cjk and not corpus_is_cjk:
+        return _translate(db, query, "English")
+    if not query_is_cjk and corpus_is_cjk:
+        return _translate(db, query, "Chinese")
+    return query
+
+from app.services.data_access import (
+    actor_claims, edge_visible, effective_data_branches, entity_prefilter, relation_allowed, sort_field_allowed,
+    take_visible, visible_row,
+)
 
 
 class OntologyToolError(Exception):
@@ -18,20 +98,23 @@ class OntologyToolError(Exception):
 
 
 def execute_ontology_read(db: Session, *, descriptor_id: str, parameters: dict,
-                          correlation_id: str) -> tuple[str, dict]:
+                          correlation_id: str, user_id: str) -> tuple[str, dict]:
     if descriptor_id == "ontology.read_instances":
-        return _read_instances(db, parameters, correlation_id)
+        return _read_instances(db, parameters, correlation_id, user_id)
     if descriptor_id == "ontology.traverse_relations":
-        return _traverse_relations(db, parameters, correlation_id)
+        return _traverse_relations(db, parameters, correlation_id, user_id)
     if descriptor_id == "ontology.execute_read_logic":
         return ("read", {"logic": parameters.get("logic_id"), "correlation_id": correlation_id})
     raise OntologyToolError("DESCRIPTOR_UNKNOWN")
 
 
-MAX_READ_INSTANCES_LIMIT = 50
+MAX_READ_INSTANCES_LIMIT = 200
+# A small corpus should be read in one call. Cap the returned text so a large
+# ontology cannot blow the model's context budget in a single tool result.
+MAX_READ_INSTANCES_CHARS = 200_000
 
 
-def _read_instances(db: Session, parameters: dict, correlation_id: str) -> tuple[str, dict]:
+def _read_instances(db: Session, parameters: dict, correlation_id: str, user_id: str) -> tuple[str, dict]:
     ontology_id = parameters.get("ontology_id")
     release_id = parameters.get("release_id")
     query = parameters.get("query") or ""
@@ -40,10 +123,13 @@ def _read_instances(db: Session, parameters: dict, correlation_id: str) -> tuple
     # "unbounded", and a runaway model-supplied value must not blow the
     # context budget in one call.
     limit = max(1, min(int(parameters.get("limit") or 20), MAX_READ_INSTANCES_LIMIT))
+    offset = max(0, int(parameters.get("offset") or 0))
     if not ontology_id or not release_id:
         raise OntologyToolError("READ_PARAMETERS_REQUIRED")
     sort_by = parameters.get("sort_by")
     sort_order = parameters.get("sort_order")
+    pg = db.get_bind().dialect.name == "postgresql"
+    row_text = "ei.row_data::text" if pg else "ei.row_data"
     # sort_by/sort_order let the model find a min/max in one call instead of
     # paging through every row (playbook: a query tool with only pagination
     # exhausts the tool-round budget on "which X has the least/most Y"
@@ -67,7 +153,10 @@ def _read_instances(db: Session, parameters: dict, correlation_id: str) -> tuple
         )
     else:
         order_clause = "ORDER BY ei.updated_at DESC"
-    params = {"o": ontology_id, "rid": release_id, "q": f"%{query}%", "lim": limit}
+    # A Chinese question over an English corpus has no lexical overlap; the
+    # boundary translates it once, then the ranked search runs on that text.
+    search_query = _search_query(db, ontology_id, query) if (query and pg) else query
+    params = {"o": ontology_id, "rid": release_id, "q": f"%{search_query}%"}
     if sort_by:
         params["sort_field"] = sort_by
     # entity_type scopes the search to one entity's instances (matched against
@@ -85,17 +174,81 @@ def _read_instances(db: Session, parameters: dict, correlation_id: str) -> tuple
             "AND (e.name_cn = :et OR e.type = :et OR e.name_en = :et))"
         )
         params["et"] = entity_type
-    rows = db.execute(text(
-        "SELECT ei.id AS instance_id, ei.entity_id, ei.revision, ei.row_data "
-        "FROM entity_instances ei "
-        "WHERE ei.ontology_id = :o AND ei.deleted_at IS NULL AND ei.row_data::text ILIKE :q "
+    # data grant 分支（app.services.data_access）：实体白名单先在 SQL 里收窄，
+    # 行策略和属性投影逐行判定，凑满 limit 才停，过滤发生在截断之前
+    branches = effective_data_branches(db, user_id=user_id, ontology_id=ontology_id, capability="read_instances")
+    if not branches:
+        return ("read", {"items": [], "correlation_id": correlation_id})
+    if sort_by and not sort_field_allowed(branches, sort_by):
+        raise OntologyToolError("SORT_FIELD_NOT_ALLOWED")
+    allowed_entities = entity_prefilter(branches)
+    if allowed_entities is not None:
+        entity_filter += " AND ei.entity_id = ANY(:allowed_entities)"
+        params["allowed_entities"] = sorted(allowed_entities)
+    ranked = bool(query) and pg and not sort_by
+    params["qraw"] = search_query
+    if ranked:
+        # Lexical hybrid: trigram word similarity (handles partial words and
+        # typos) plus full-text rank (handles multi-word questions). Both are
+        # indexed by migration 0057; ILIKE stays as the exact-substring channel.
+        score_sql = (
+            "GREATEST(word_similarity(:qraw, ei.row_data::text), "
+            "ts_rank_cd(to_tsvector('simple', ei.row_data::text), "
+            "plainto_tsquery('simple', :qraw)))"
+        )
+        match_sql = (
+            f"({row_text} ILIKE :q OR word_similarity(:qraw, ei.row_data::text) >= 0.15 "
+            "OR to_tsvector('simple', ei.row_data::text) @@ plainto_tsquery('simple', :qraw))"
+        )
+    else:
+        score_sql = None
+        match_sql = f"{row_text} ILIKE :q"
+    terms = [term for term in re.split(r"[\W_]+", search_query.lower()) if len(term) >= 2] if ranked else []
+    base_where = (
+        "WHERE ei.ontology_id = :o AND ei.deleted_at IS NULL "
         f"{entity_filter} "
         "AND EXISTS (SELECT 1 FROM ontology_releases rel WHERE rel.id = :rid "
         "AND rel.ontology_id = ei.ontology_id "
         "AND rel.manifest_projection @> jsonb_build_object('entities', "
         "jsonb_build_array(jsonb_build_object('id', ei.entity_id)))) "
-        f"{order_clause} LIMIT :lim"
-    ), params).mappings().all()
+    )
+    select_score = f", {score_sql} AS search_score" if score_sql else ""
+
+    def run(match: str | None, order: str, sql_limit: int | None = None,
+            apply_terms: bool = True):
+        where = base_where + (f" AND {match}" if match else "")
+        tail = f" LIMIT {sql_limit}" if sql_limit else ""
+        result = db.execute(text(
+            "SELECT ei.id AS instance_id, ei.entity_id, ei.revision, ei.row_data"
+            f"{select_score} FROM entity_instances ei {where} {order}{tail}"
+        ).execution_options(yield_per=200), params).mappings()
+        try:
+            return take_visible(
+                result, branches, actor_claims(db, user_id), limit,
+                query=None if ranked else search_query,
+                terms=terms if (ranked and apply_terms) else None,
+                offset=offset,
+            )
+        finally:
+            result.close()
+
+    if ranked:
+        rows = run(match_sql, f"ORDER BY {score_sql} DESC, ei.updated_at DESC")
+        total = db.execute(
+            text(f"SELECT count(*) FROM entity_instances ei {base_where} AND {match_sql}"), params
+        ).scalar_one()
+        if not rows:
+            # No lexical hit is a signal, not an empty answer: return the
+            # nearest rows by word similarity so the model can still read them.
+            # Keep the term check here too: the SQL score reads every field,
+            # and the fallback must not turn a hidden-field match into a hit.
+            rows = run(None, f"ORDER BY {score_sql} DESC", sql_limit=max(limit * 4, 200))
+            total = len(rows)
+    else:
+        rows = run(match_sql, order_clause)
+        total = db.execute(
+            text(f"SELECT count(*) FROM entity_instances ei {base_where} AND {match_sql}"), params
+        ).scalar_one()
     # SQL refetch + revision check on every hit
     results = []
     for hit in rows:
@@ -105,18 +258,49 @@ def _read_instances(db: Session, parameters: dict, correlation_id: str) -> tuple
         ), {"id": hit["instance_id"], "rev": hit["revision"]}).mappings().one_or_none()
         if not fresh:
             continue
-        results.append({
+        item = {
             "instance_id": hit["instance_id"], "entity_id": hit["entity_id"],
             "revision": hit["revision"], "row_data": hit["row_data"],
-        })
-    payload = {"items": results, "correlation_id": correlation_id}
-    if not sort_by and len(results) >= limit:
+        }
+        if score_sql:
+            item["score"] = round(float(hit["search_score"]), 3)
+        results.append(item)
+    # A small corpus should be read whole. Stop before the text budget, not
+    # before the row limit, so a 124-row transcript fits in one tool result.
+    kept: list[dict] = []
+    used = 0
+    truncated = False
+    for row in results:
+        size = len(json.dumps(row["row_data"], ensure_ascii=False))
+        if kept and used + size > MAX_READ_INSTANCES_CHARS:
+            truncated = True
+            break
+        kept.append(row)
+        used += size
+    results = kept
+    payload = {
+        "items": results,
+        "total": int(total),
+        "offset": offset,
+        "has_more": int(total) > offset + len(results),
+        "correlation_id": correlation_id,
+    }
+    if search_query != query:
+        payload["query_used"] = search_query
+    if payload["has_more"]:
+        payload["next_offset"] = offset + len(results)
+    if truncated:
+        payload["note"] = (
+            f"返回的正文已达到 {MAX_READ_INSTANCES_CHARS} 字符上限，还有数据未显示。"
+            "请加上 entity_type 或 query 缩小范围。"
+        )
+    elif not sort_by and len(results) >= limit and payload["has_more"]:
         # a full page with no sort_by is easy to mistake for "the whole
         # dataset" — a model that stops here on a min/max question answers
         # confidently wrong instead of failing loudly, which is worse than
         # TOOL_ROUND_LIMIT.  Tell it explicitly not to assume completeness.
         payload["note"] = (
-            f"结果已达到本次返回上限（{limit} 条），可能还有更多未显示的数据，"
+            f"结果已达到本次返回上限（{limit} 条），实际共 {total} 条，还有未显示的数据，"
             "不能当作全部数据。如需查找某字段的最大值/最小值，请改用 sort_by + "
             "sort_order 参数重新查询；如只需某一类实体的数据，加上 entity_type "
             f"参数缩小范围；也可以提高 limit（最多 {MAX_READ_INSTANCES_LIMIT}）。"
@@ -128,7 +312,7 @@ MAX_TRAVERSE_DEPTH = 50
 MAX_TRAVERSE_LIMIT = 200
 
 
-def _traverse_relations(db: Session, parameters: dict, correlation_id: str) -> tuple[str, dict]:
+def _traverse_relations(db: Session, parameters: dict, correlation_id: str, user_id: str) -> tuple[str, dict]:
     """Bounded multi-hop BFS outward from `instance_id`, walking only relation
     types this exact release exposes (release-filtered, matching the single-
     hop behavior this replaces). `depth` (default 1 — unspecified callers,
@@ -146,34 +330,59 @@ def _traverse_relations(db: Session, parameters: dict, correlation_id: str) -> t
     limit = max(1, min(int(parameters.get("limit", 20)), MAX_TRAVERSE_LIMIT))
     if not ontology_id or not release_id or not instance_id:
         raise OntologyToolError("TRAVERSE_PARAMETERS_REQUIRED")
-    # relation types this exact release exposes — resolved once up front so
-    # the walk itself is a plain id-membership filter, not a per-hop jsonb
-    # containment check
+    # relation types this exact release exposes, narrowed to the ones the
+    # caller's data grant branches allow
     released_relation_ids = db.execute(text(
         "SELECT jsonb_array_elements(rel.manifest_projection->'relations')->>'id' "
         "FROM ontology_releases rel WHERE rel.id = :rid AND rel.ontology_id = :o"
     ), {"rid": release_id, "o": ontology_id}).scalars().all()
-    if not released_relation_ids:
+    branches = effective_data_branches(db, user_id=user_id, ontology_id=ontology_id,
+                                       capability="traverse_relations")
+    relation_ids = [r for r in released_relation_ids if relation_allowed(branches, r)]
+    if not relation_ids:
         return ("read", {"edges": [], "correlation_id": correlation_id})
+    # 逐跳 BFS：同一个分支同时允许关系类型和两端实例，边才返回，也只从这样的边继续走（spec §4.5）
+    actor = actor_claims(db, user_id)
+    start = _instance_rows(db, ontology_id, {instance_id}).get(instance_id)
+    if start is None or visible_row(branches, start["entity_id"], start["row_data"], actor) is None:
+        return ("read", {"edges": [], "correlation_id": correlation_id})
+    seen_nodes, seen_edges, edges = {instance_id}, set(), []
+    frontier = {instance_id}
+    for _ in range(depth):
+        if not frontier or len(edges) >= limit:
+            break
+        hop = db.execute(text(
+            "SELECT eir.id AS edge_id, eir.source_instance_id, eir.target_instance_id, eir.relation_definition_id "
+            "FROM entity_instance_relations eir "
+            "WHERE eir.ontology_id = :o AND eir.deleted_at IS NULL AND eir.relation_definition_id = ANY(:rel_ids) "
+            "AND (eir.source_instance_id = ANY(:ids) OR eir.target_instance_id = ANY(:ids)) ORDER BY eir.id"
+        ), {"o": ontology_id, "rel_ids": relation_ids, "ids": sorted(frontier)}).mappings().all()
+        hop = [dict(r) for r in hop if r["edge_id"] not in seen_edges]
+        endpoints = _instance_rows(db, ontology_id,
+                                   {r["source_instance_id"] for r in hop} | {r["target_instance_id"] for r in hop})
+        next_frontier = set()
+        for row in hop:
+            if not edge_visible(branches, row["relation_definition_id"], endpoints.get(row["source_instance_id"]),
+                                endpoints.get(row["target_instance_id"]), actor):
+                continue
+            seen_edges.add(row["edge_id"])
+            edges.append(row)
+            for node in (row["source_instance_id"], row["target_instance_id"]):
+                if node not in seen_nodes:
+                    seen_nodes.add(node)
+                    next_frontier.add(node)
+            if len(edges) >= limit:
+                break
+        frontier = next_frontier
+    return ("read", {"edges": edges, "correlation_id": correlation_id})
+
+
+def _instance_rows(db: Session, ontology_id: str, ids: set) -> dict:
+    """实例 id → {"entity_id", "row_data"}，只含本体内未删除的实例"""
+    if not ids:
+        return {}
     rows = db.execute(text(
-        "WITH RECURSIVE frontier(instance_id, edge_id, hop) AS ( "
-        "  SELECT CAST(:iid AS varchar), CAST(NULL AS varchar), 0 "
-        "  UNION "
-        "  SELECT "
-        "    CASE WHEN eir.source_instance_id = fr.instance_id THEN eir.target_instance_id "
-        "         ELSE eir.source_instance_id END, "
-        "    eir.id, fr.hop + 1 "
-        "  FROM frontier fr "
-        "  JOIN entity_instance_relations eir "
-        "    ON (eir.source_instance_id = fr.instance_id OR eir.target_instance_id = fr.instance_id) "
-        "  WHERE eir.ontology_id = :o AND eir.deleted_at IS NULL "
-        "  AND eir.relation_definition_id = ANY(:rel_ids) AND fr.hop < :depth "
-        ") "
-        "SELECT DISTINCT eir.id AS edge_id, eir.source_instance_id, eir.target_instance_id, "
-        "eir.relation_definition_id "
-        "FROM entity_instance_relations eir "
-        "WHERE eir.id IN (SELECT edge_id FROM frontier WHERE edge_id IS NOT NULL) "
-        "LIMIT :lim"
-    ), {"o": ontology_id, "iid": instance_id, "rel_ids": list(released_relation_ids),
-        "depth": depth, "lim": limit}).mappings().all()
-    return ("read", {"edges": [dict(r) for r in rows], "correlation_id": correlation_id})
+        "SELECT id, entity_id, row_data FROM entity_instances "
+        "WHERE ontology_id = :o AND deleted_at IS NULL AND id = ANY(:ids)"
+    ), {"o": ontology_id, "ids": sorted(ids)}).mappings().all()
+    return {r["id"]: {"entity_id": r["entity_id"], "row_data": r["row_data"]} for r in rows}
